@@ -60,7 +60,7 @@
 #define TAG                     "NODE_SENSOR"
 #define DHT_GPIO                GPIO_NUM_10
 #define STATUS_LED_GPIO         GPIO_NUM_7 // Chân cắm LED đơn ngoài (Anode (+) qua trở 220-330R vào GPIO7, Cathode (-) nối GND)
-#define PAIR_BUTTON_GPIO        GPIO_NUM_9
+#define PAIR_BUTTON_GPIO        GPIO_NUM_3
 
 #define SENSOR_NODE_ID          "sensor-01"
 #define NODE_JOINER_PSKD        "DATN2026"
