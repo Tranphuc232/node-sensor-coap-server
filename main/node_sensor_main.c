@@ -53,6 +53,7 @@
 #include "openthread/ip6.h"
 #include "openthread/message.h"
 #include "openthread/thread.h"
+#include "openthread/link.h"
 #include "openthread/thread_ftd.h"
 #include "openthread/srp_client.h"
 #include "openthread/joiner.h"
@@ -60,7 +61,7 @@
 #define TAG                     "NODE_SENSOR"
 #define DHT_GPIO                GPIO_NUM_10
 #define STATUS_LED_GPIO         GPIO_NUM_7 // Chân cắm LED đơn ngoài (Anode (+) qua trở 220-330R vào GPIO7, Cathode (-) nối GND)
-#define PAIR_BUTTON_GPIO        GPIO_NUM_9
+#define PAIR_BUTTON_GPIO        GPIO_NUM_3
 
 #define SENSOR_NODE_ID          "sensor-01"
 #define NODE_JOINER_PSKD        "DATN2026"
@@ -107,6 +108,7 @@ static otIp6Address s_gateway_addr;
 static bool s_has_gateway_addr = false;
 static volatile bool s_pairing_in_progress = false;
 static volatile bool s_announce_acked = false;
+static volatile bool s_announce_pending = false;
 static volatile bool s_announce_started = false;
 static volatile bool s_announce_in_flight = false;
 static volatile bool s_was_attached = false;
@@ -242,11 +244,28 @@ static void sensor_report_resp_cb(void *aContext, otMessage *aMessage,
                                   const otMessageInfo *aMessageInfo, otError aResult)
 {
     (void)aContext;
-    (void)aMessage;
-    (void)aMessageInfo;
     s_announce_in_flight = false;
-    if (aResult == OT_ERROR_NONE) {
+    if (aResult != OT_ERROR_NONE || aMessage == NULL ||
+        otCoapMessageGetCode(aMessage) != OT_COAP_CODE_CHANGED) return;
+    char status[16] = {0};
+    uint16_t offset = otMessageGetOffset(aMessage);
+    uint16_t length = otMessageGetLength(aMessage) - offset;
+    if (length == 0 || length >= sizeof(status)) return;
+    if (otMessageRead(aMessage, offset, status, length) != length) return;
+    if (strcmp(status, "accepted") == 0) {
         s_announce_acked = true;
+        s_announce_pending = false;
+        if (aMessageInfo != NULL && !otIp6IsAddressUnspecified(&aMessageInfo->mPeerAddr)) {
+            if (!s_has_gateway_addr || memcmp(&s_gateway_addr, &aMessageInfo->mPeerAddr, sizeof(otIp6Address)) != 0) {
+                s_gateway_addr = aMessageInfo->mPeerAddr;
+                s_has_gateway_addr = true;
+                gateway_addr_save_nvs(&s_gateway_addr);
+            }
+        }
+    } else if (strcmp(status, "pending") == 0) {
+        s_announce_pending = true;
+    } else if (strcmp(status, "rejected") == 0) {
+        s_announce_pending = false;
     }
 }
 
@@ -288,7 +307,17 @@ static void sensor_send_coap_report(const char *payload, bool confirmable, bool 
         otCoapMessageGenerateToken(msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
         otCoapMessageAppendUriPathOptions(msg, "report");
         otCoapMessageSetPayloadMarker(msg);
-        otMessageAppend(msg, payload, (uint16_t)strlen(payload));
+        char identified_payload[80];
+        snprintf(identified_payload, sizeof(identified_payload), "%s", payload);
+        const otExtAddress *joiner_id = otJoinerGetId(instance);
+        if (joiner_id != NULL) {
+            size_t used = strlen(identified_payload);
+            snprintf(identified_payload + used, sizeof(identified_payload) - used,
+                     "|id=%02x%02x%02x%02x%02x%02x%02x%02x",
+                     joiner_id->m8[0], joiner_id->m8[1], joiner_id->m8[2], joiner_id->m8[3],
+                     joiner_id->m8[4], joiner_id->m8[5], joiner_id->m8[6], joiner_id->m8[7]);
+        }
+        otMessageAppend(msg, identified_payload, (uint16_t)strlen(identified_payload));
 
         otError err;
         if (use_con) {
@@ -335,7 +364,7 @@ static void sensor_heartbeat_task(void *pvParameters)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(30000));
         if (s_was_attached && !s_pairing_in_progress) {
-            sensor_send_heartbeat(false);
+            sensor_send_heartbeat(true);
         }
     }
 }
@@ -380,7 +409,7 @@ static void sensor_sampling_task(void *pvParameters)
         }
 
         if (read_ok && s_ot_ready && s_was_attached && !s_pairing_in_progress) {
-            sensor_send_report(temperature, humidity, false);
+            sensor_send_report(temperature, humidity, !s_announce_acked);
         }
 
         vTaskDelay(pdMS_TO_TICKS(read_ok ? SENSOR_SAMPLE_PERIOD_MS : 5000));
@@ -399,22 +428,43 @@ static void unpair_request_handler(void *aContext, otMessage *aMessage,
 {
     (void)aContext;
     otInstance *instance = esp_openthread_get_instance();
+    if (instance == NULL || aMessageInfo == NULL) return;
+
+    uint16_t offset = otMessageGetOffset(aMessage);
+    uint16_t length = otMessageGetLength(aMessage) - offset;
+    char requested_id[20] = {0};
+    bool id_matches = false;
+    if (otCoapMessageGetCode(aMessage) == OT_COAP_CODE_POST && length == 19 &&
+        otMessageRead(aMessage, offset, requested_id, length) == length &&
+        memcmp(requested_id, "id=", 3) == 0) {
+        const otExtAddress *joiner_id = otJoinerGetId(instance);
+        if (joiner_id != NULL) {
+            char own_id[17];
+            snprintf(own_id, sizeof(own_id), "%02x%02x%02x%02x%02x%02x%02x%02x",
+                     joiner_id->m8[0], joiner_id->m8[1], joiner_id->m8[2], joiner_id->m8[3],
+                     joiner_id->m8[4], joiner_id->m8[5], joiner_id->m8[6], joiner_id->m8[7]);
+            id_matches = memcmp(requested_id + 3, own_id, 16) == 0;
+        }
+    }
+
+    otCoapCode code = id_matches ? OT_COAP_CODE_CHANGED : OT_COAP_CODE_FORBIDDEN;
     otCoapType resp_type = (otCoapMessageGetType(aMessage) == OT_COAP_TYPE_CONFIRMABLE)
                                ? OT_COAP_TYPE_ACKNOWLEDGMENT
                                : OT_COAP_TYPE_NON_CONFIRMABLE;
     otMessage *response = otCoapNewMessage(instance, NULL);
-    if (response != NULL) {
-        if (otCoapMessageInitResponse(response, aMessage, resp_type, OT_COAP_CODE_CHANGED) == OT_ERROR_NONE) {
-            if (otCoapSendResponse(instance, response, aMessageInfo) != OT_ERROR_NONE) {
-                otMessageFree(response);
-            }
-        } else {
-            otMessageFree(response);
-        }
+    if (response == NULL) return;
+    otError err = otCoapMessageInitResponse(response, aMessage, resp_type, code);
+    if (err == OT_ERROR_NONE) err = otCoapSendResponse(instance, response, aMessageInfo);
+    if (err != OT_ERROR_NONE) {
+        otMessageFree(response);
+        return;
     }
-    ESP_LOGW(TAG, "=======================================================");
-    ESP_LOGW(TAG, ">>> RECEIVED REMOTE UNPAIR FROM GATEWAY! LEAVING... <<<");
-    ESP_LOGW(TAG, "=======================================================");
+    if (!id_matches) {
+        ESP_LOGW(TAG, "Rejected /unpair: target Joiner ID does not match this node");
+        return;
+    }
+
+    ESP_LOGW(TAG, "Received identity-matched /unpair; leaving Thread network");
     s_pair_abort_requested = true;
     if (s_join_result_queue != NULL) {
         otError abort_err = OT_ERROR_ABORT;
@@ -473,37 +523,21 @@ static void sensor_request_handler(void *aContext, otMessage *aMessage,
 
     int64_t now_ms = get_current_time_ms();
 
-    if (!snapshot.has_valid_sample) {
-        otMessage *response = otCoapNewMessage(instance, NULL);
-        if (response != NULL) {
-            const char *err_json = "{\"error\":\"No sensor data available yet\"}";
-            otError err = otCoapMessageInitResponse(response, aMessage, resp_type, OT_COAP_CODE_SERVICE_UNAVAILABLE);
-            if (err == OT_ERROR_NONE) {
-                err = otCoapMessageAppendContentFormatOption(response, OT_COAP_OPTION_CONTENT_FORMAT_JSON);
-            }
-            if (err == OT_ERROR_NONE) {
-                err = otCoapMessageSetPayloadMarker(response);
-            }
-            if (err == OT_ERROR_NONE) {
-                err = otMessageAppend(response, err_json, (uint16_t)strlen(err_json));
-            }
-            if (err == OT_ERROR_NONE) {
-                err = otCoapSendResponse(instance, response, aMessageInfo);
-            }
-            if (err != OT_ERROR_NONE) {
-                otMessageFree(response);
-            }
-        }
-        return;
-    }
-
-    int64_t age_ms = now_ms - snapshot.last_success_ms;
-    if (age_ms < 0) age_ms = 0;
-    bool stale = (age_ms > SENSOR_STALE_THRESH_MS);
-
     char json_buf[256];
-    int len = snprintf(json_buf, sizeof(json_buf),
-                       "{\"node_id\":\"%s\",\"sensor\":\"DHT11\","
+    int len = 0;
+
+    if (!snapshot.has_valid_sample) {
+        len = snprintf(json_buf, sizeof(json_buf),
+                       "{\"node_id\":\"%s\",\"sensor\":\"DHT11\",\"ready\":false,"
+                       "\"sample_seq\":0,\"last_read_ok\":false,\"stale\":true}",
+                       SENSOR_NODE_ID);
+    } else {
+        int64_t age_ms = now_ms - snapshot.last_success_ms;
+        if (age_ms < 0) age_ms = 0;
+        bool stale = (age_ms > SENSOR_STALE_THRESH_MS);
+
+        len = snprintf(json_buf, sizeof(json_buf),
+                       "{\"node_id\":\"%s\",\"sensor\":\"DHT11\",\"ready\":true,"
                        "\"temperature_c\":%.1f,\"humidity_pct\":%.1f,"
                        "\"sample_seq\":%" PRIu32 ",\"age_ms\":%" PRId64 ","
                        "\"last_read_ok\":%s,\"stale\":%s}",
@@ -514,6 +548,7 @@ static void sensor_request_handler(void *aContext, otMessage *aMessage,
                        age_ms,
                        snapshot.last_read_ok ? "true" : "false",
                        stale ? "true" : "false");
+    }
 
     if (len <= 0 || len >= (int)sizeof(json_buf)) {
         ESP_LOGE(TAG, "JSON buffer overflow or format error: %d", len);
@@ -577,7 +612,11 @@ static otSrpClientService s_node_srp_service = {
 
 static void node_srp_register_locked(otInstance *instance)
 {
-    otError err = otSrpClientSetHostName(instance, NODE_SRP_NAME);
+    const otSrpClientHostInfo *host = otSrpClientGetHostInfo(instance);
+    otError err = OT_ERROR_NONE;
+    if (host == NULL || host->mName == NULL || strcmp(host->mName, NODE_SRP_NAME) != 0) {
+        err = otSrpClientSetHostName(instance, NODE_SRP_NAME);
+    }
     if (err != OT_ERROR_NONE && err != OT_ERROR_ALREADY) {
         ESP_LOGE(TAG, "SRP SetHostName failed: %d", (int)err);
         return;
@@ -610,20 +649,32 @@ static void node_srp_register_locked(otInstance *instance)
 static void sensor_announce_task(void *pvParameters)
 {
     (void)pvParameters;
-    for (int i = 0; i < 3 && !s_announce_acked; i++) {
+    for (int i = 0; !s_announce_acked && (i < 4 || (s_announce_pending && i < 30)); i++) {
         if (!s_was_attached || s_pairing_in_progress) break;
         if (i == 0) {
-            vTaskDelay(pdMS_TO_TICKS(1500));
+            vTaskDelay(pdMS_TO_TICKS(500));
+            for (int wait_srp = 0; wait_srp < 3 && !s_pairing_in_progress && s_was_attached; wait_srp++) {
+                bool has_gw = false;
+                if (esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
+                    otInstance *inst = esp_openthread_get_instance();
+                    otIp6Address tmp_gw;
+                    has_gw = (inst != NULL && sensor_get_gateway_ip(inst, &tmp_gw));
+                    esp_openthread_lock_release();
+                }
+                if (has_gw) break;
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
         } else {
             int waited_ms = 0;
-            while (s_announce_in_flight && !s_announce_acked && waited_ms < 7000) {
+            while (s_announce_in_flight && !s_announce_acked && waited_ms < 5000) {
+                if (!s_was_attached || s_pairing_in_progress) break;
+                vTaskDelay(pdMS_TO_TICKS(150));
+                waited_ms += 150;
+            }
+            int interval_ms = s_announce_pending ? 2000 : 2500;
+            for (int w = 0; w < interval_ms && !s_announce_acked; w += 200) {
                 if (!s_was_attached || s_pairing_in_progress) break;
                 vTaskDelay(pdMS_TO_TICKS(200));
-                waited_ms += 200;
-            }
-            for (int w = 0; w < 3500 && !s_announce_acked; w += 250) {
-                if (!s_was_attached || s_pairing_in_progress) break;
-                vTaskDelay(pdMS_TO_TICKS(250));
             }
         }
         if (s_announce_acked || !s_was_attached || s_pairing_in_progress) break;
@@ -640,7 +691,8 @@ static void sensor_announce_task(void *pvParameters)
                     hum = s_sensor_data.humidity_pct;
                     xSemaphoreGive(s_sensor_mutex);
                 }
-                ESP_LOGI(TAG, ">>> Sending Sensor Boot Announcement (%d/3, has_sample=%d) <<<", i + 1, has_sample);
+                ESP_LOGI(TAG, ">>> Sending Sensor Boot/Pair Announcement (#%d, has_sample=%d, pending=%d) <<<",
+                         i + 1, has_sample, (int)s_announce_pending);
                 if (has_sample) {
                     sensor_send_report(temp, hum, true);
                 } else {
@@ -653,33 +705,43 @@ static void sensor_announce_task(void *pvParameters)
     vTaskDelete(NULL);
 }
 
-/* Callback khi vai tro Thread thay doi hoac nhan Network Data moi */
 static void ot_state_changed_cb(otChangedFlags flags, void *context)
 {
     (void)context;
-    if ((flags & OT_CHANGED_THREAD_ROLE) || (flags & OT_CHANGED_THREAD_NETDATA)) {
+    if (flags & (OT_CHANGED_THREAD_ROLE | OT_CHANGED_THREAD_NETDATA |
+                 OT_CHANGED_THREAD_PARTITION_ID)) {
         otInstance *instance = esp_openthread_get_instance();
         otDeviceRole role = otThreadGetDeviceRole(instance);
         ESP_LOGI(TAG, "Thread Role / NetData changed to: %s (%d, flags=0x%08lx)", otThreadDeviceRoleToString(role), role, (unsigned long)flags);
+        if ((flags & (OT_CHANGED_THREAD_ROLE | OT_CHANGED_THREAD_PARTITION_ID)) &&
+            role >= OT_DEVICE_ROLE_CHILD) {
+            const otExtAddress *addr = otLinkGetExtendedAddress(instance);
+            ESP_LOGI(TAG, "[THREAD_TOPOLOGY] ext_addr=%02x%02x%02x%02x%02x%02x%02x%02x partition=0x%08lx role=%s",
+                     addr->m8[0], addr->m8[1], addr->m8[2], addr->m8[3],
+                     addr->m8[4], addr->m8[5], addr->m8[6], addr->m8[7],
+                     (unsigned long)otThreadGetPartitionId(instance), otThreadDeviceRoleToString(role));
+        }
 
         if (role == OT_DEVICE_ROLE_CHILD || role == OT_DEVICE_ROLE_ROUTER || role == OT_DEVICE_ROLE_LEADER) {
             s_led_mode = LED_MODE_ON;
             node_srp_register_locked(instance);
-            if (!s_was_attached && !s_announce_started) {
+            if (!s_pairing_in_progress && !s_was_attached && !s_announce_started) {
                 s_was_attached = true;
                 s_announce_started = true;
                 s_announce_acked = false;
+                s_announce_pending = false;
                 s_announce_in_flight = false;
                 if (xTaskCreate(sensor_announce_task, "sens_ann", 3072, NULL, 3, NULL) != pdPASS) {
                     s_announce_started = false;
                 }
-            } else {
+            } else if (!s_pairing_in_progress) {
                 s_was_attached = true;
             }
         } else if (role == OT_DEVICE_ROLE_DETACHED || role == OT_DEVICE_ROLE_DISABLED) {
             s_was_attached = false;
             s_announce_started = false;
             s_announce_acked = false;
+            s_announce_pending = false;
             s_announce_in_flight = false;
             if (!s_pairing_in_progress) {
                 s_led_mode = LED_MODE_BLINK_SEARCHING;
@@ -713,11 +775,65 @@ static void pair_join_callback(otError result, void *context)
     }
 }
 
+static volatile uint32_t s_leave_request_seq = 0;
+static volatile uint32_t s_leave_ack_seq = 0;
+
+static void local_leave_response(void *context, otMessage *message,
+                                 const otMessageInfo *info, otError result)
+{
+    (void)info;
+    if (result == OT_ERROR_NONE && message != NULL &&
+        otCoapMessageGetCode(message) == OT_COAP_CODE_CHANGED) {
+        s_leave_ack_seq = (uint32_t)(uintptr_t)context;
+    }
+}
+
+static void sensor_notify_local_leave(void)
+{
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) return;
+    otInstance *instance = esp_openthread_get_instance();
+    otIp6Address gateway_addr;
+    if (instance == NULL || otThreadGetDeviceRole(instance) < OT_DEVICE_ROLE_CHILD ||
+        !sensor_get_gateway_ip(instance, &gateway_addr)) {
+        esp_openthread_lock_release();
+        return;
+    }
+    const otExtAddress *joiner_id = otJoinerGetId(instance);
+    otMessage *message = otCoapNewMessage(instance, NULL);
+    otError error = OT_ERROR_NO_BUFS;
+    uint32_t seq = ++s_leave_request_seq;
+    s_leave_ack_seq = 0;
+    if (message != NULL && joiner_id != NULL) {
+        char payload[40];
+        snprintf(payload, sizeof(payload), "sensor:leave|id=%02x%02x%02x%02x%02x%02x%02x%02x",
+                 joiner_id->m8[0], joiner_id->m8[1], joiner_id->m8[2], joiner_id->m8[3],
+                 joiner_id->m8[4], joiner_id->m8[5], joiner_id->m8[6], joiner_id->m8[7]);
+        otCoapMessageInit(message, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
+        otCoapMessageGenerateToken(message, OT_COAP_DEFAULT_TOKEN_LENGTH);
+        otCoapMessageAppendUriPathOptions(message, "report");
+        otCoapMessageSetPayloadMarker(message);
+        otMessageAppend(message, payload, strlen(payload));
+        otMessageInfo info = {0};
+        info.mPeerAddr = gateway_addr;
+        info.mPeerPort = OT_DEFAULT_COAP_PORT;
+        error = otCoapSendRequest(instance, message, &info, local_leave_response,
+                                  (void *)(uintptr_t)seq);
+    }
+    if (error != OT_ERROR_NONE && message != NULL) otMessageFree(message);
+    esp_openthread_lock_release();
+    if (error != OT_ERROR_NONE) return;
+    for (int i = 0; i < 40 && s_leave_ack_seq != seq; i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    ESP_LOGI(TAG, "Local leave notice to Gateway acknowledged=%d", s_leave_ack_seq == seq);
+}
+
 static void pair_reset_and_join(void)
 {
     if (s_pairing_in_progress) {
         return;
     }
+    sensor_notify_local_leave();
     s_pairing_in_progress = true;
     s_pair_restart_requested = false;
     s_pair_abort_requested = false;
@@ -756,6 +872,7 @@ static void pair_reset_and_join(void)
     s_was_attached = false;
     s_announce_in_flight = false;
     s_announce_acked = false;
+    s_announce_pending = false;
 
     // 3. Chuyen LED sang che do chop tat nhanh 150ms
     s_led_mode = LED_MODE_BLINK_PAIRING;
@@ -798,7 +915,11 @@ static void pair_reset_and_join(void)
                  (unsigned long)attempt, (esp_timer_get_time() / 1000 - start_ms) / 1000);
 
         otError join_result = OT_ERROR_GENERIC;
-        BaseType_t recv = xQueueReceive(s_join_result_queue, &join_result, pdMS_TO_TICKS(35000));
+        // Let OpenThread try every discovered Joiner Router before restarting.
+        int64_t remaining_ms = 60000 - (esp_timer_get_time() / 1000 - start_ms);
+        BaseType_t recv = (remaining_ms > 0)
+            ? xQueueReceive(s_join_result_queue, &join_result, pdMS_TO_TICKS((uint32_t)remaining_ms))
+            : pdFALSE;
 
         if (s_pair_abort_requested) {
             break;
@@ -810,6 +931,11 @@ static void pair_reset_and_join(void)
         if (recv == pdTRUE && join_result == OT_ERROR_NONE) {
             join_success = true;
             ESP_LOGI(TAG, ">>> JOINER SUCCESS on attempt #%lu! <<<", (unsigned long)attempt);
+            break;
+        }
+
+        if (recv != pdTRUE) {
+            ESP_LOGW(TAG, "Joiner window expired while waiting for OpenThread result");
             break;
         }
 
@@ -866,6 +992,7 @@ static void pair_unpair_clean(void)
     s_announce_started = false;
     s_announce_in_flight = false;
     s_announce_acked = false;
+    s_announce_pending = false;
     s_pair_abort_requested = false;
     s_pair_restart_requested = false;
     s_led_mode = LED_MODE_BLINK_SEARCHING;
